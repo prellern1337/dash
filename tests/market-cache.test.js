@@ -95,3 +95,18 @@ test("large backfills are paged; results are capped per instrument",async()=>{
   assert.equal(rows.at(-1).value,4);
   assert.equal(f.calls.at(-1).get("offset"),"1000");
 });
+
+test("one shared window evicts the oldest observation across keys on late inserts", async()=>{
+  const f=fixture("global");
+  const opts={...f.opts,sharedLimit:true,daily:false,limit:2};
+  f.add(1,"watch_a",1,"2026-02-02",-500000);
+  f.add(2,"watch_b",2,"2026-02-03",-400000);
+  await f.read(0,opts);
+  assert.equal(f.calls.length,1);
+  f.add(3,"watch_b",3,"2026-02-04",1000);
+  assert.deepEqual((await f.read(1800000,opts)).map(r=>r.value),[3,2]);
+  assert.equal(f.calls.length,2);
+  // The normal per-instrument read must not reuse the shared window.
+  await f.read(1801000,{...opts,sharedLimit:false});
+  assert.equal(f.calls.length,4);
+});

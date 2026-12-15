@@ -1,3 +1,4 @@
+import { marketRows, SERIES_COLUMNS } from "../lib/market-cache.js";
 import { metricInsert } from "../lib/scheduled-writes.js";
 import { getSupabaseAdmin } from "../lib/supabase.js";
 import { DNB_FUND_HISTORY } from "../lib/dnb-fund-history.js";
@@ -673,7 +674,7 @@ async function insertIndexRows(rows) {
   if (!rows.length) return [];
 
   const supabase = getSupabaseAdmin();
-  const { data, error } = await metricInsert(supabase, rows).select("*");
+  const { data, error } = await metricInsert(supabase, rows).select("id");
 
   if (error) throw error;
   return data || [];
@@ -684,14 +685,14 @@ async function getExistingDates(metricKey, cutoffIso) {
 
   const { data, error } = await supabase
     .from("market_metrics")
-    .select("metric_key,observed_date")
+    .select("observed_date")
     .eq("metric_key", metricKey)
     .gte("observed_date", cutoffIso)
     .not("observed_date", "is", null);
 
   if (error) throw error;
 
-  return new Set((data || []).map((row) => `${row.metric_key}|${row.observed_date}`));
+  return new Set((data || []).map((row) => `${metricKey}|${row.observed_date}`));
 }
 
 function rowsToMetricRows(index, historyRows, fetchedAt, existingSet = new Set()) {
@@ -794,47 +795,12 @@ async function updateIndices(action) {
   };
 }
 
-async function fetchRowsForMetricKey(metricKey, cutoffIso) {
-  const supabase = getSupabaseAdmin();
-
-  const { data, error } = await supabase
-    .from("market_metrics")
-    .select("*")
-    .eq("metric_key", metricKey)
-    .eq("status", "ok")
-    .gte("observed_date", cutoffIso)
-    .not("observed_date", "is", null)
-    .order("observed_date", { ascending: true })
-    .limit(800);
-
-  if (error) throw error;
-  return data || [];
-}
-
-async function fetchRows() {
-  const cutoffIso = addDays(new Date(), -370).toISOString().slice(0, 10);
-  const results = await Promise.allSettled(
-    INDICES.map((index) => fetchRowsForMetricKey(index.metricKey, cutoffIso))
-  );
-
-  const rows = [];
-  const errors = [];
-
-  results.forEach((result, index) => {
-    const item = INDICES[index];
-
-    if (result.status === "fulfilled") {
-      rows.push(...result.value);
-    } else {
-      errors.push(`${item.name}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
-    }
-  });
-
-  if (errors.length && !rows.length) {
-    throw new Error(errors.join(" | "));
-  }
-
-  return rows;
+async function fetchRows(response) {
+  return marketRows(getSupabaseAdmin(), {
+    name: "indices", keys: INDICES.map(item => item.metricKey),
+    columns: SERIES_COLUMNS, daily: true, ok: true, limit: 800,
+    cutoff: addDays(new Date(), -370).toISOString().slice(0, 10),
+  }, {response});
 }
 
 function rowDate(row) {
@@ -987,11 +953,11 @@ export default async function handler(request, response) {
       return;
     }
 
-    const rows = await fetchRows();
+    const rows = await fetchRows(response);
     response.setHeader("Cache-Control", "no-store, max-age=0");
     response.status(200).json(buildReadPayload(rows));
   } catch (error) {
-    response.status(500).json({
+    response.status(error?.status === 402 ? 402 : 500).json({
       status: "error",
       metricGroup: "indices",
       message: error instanceof Error ? error.message : "Ukjent feil i indeks-endepunktet.",

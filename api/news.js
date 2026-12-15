@@ -1,3 +1,4 @@
+import { marketRows, NEWS_COLUMNS } from "../lib/market-cache.js";
 import { metricInsert } from "../lib/scheduled-writes.js";
 import { getSupabaseAdmin } from "../lib/supabase.js";
 
@@ -389,14 +390,14 @@ async function getExistingUrls(cutoffIso) {
 
   const { data, error } = await supabase
     .from("market_metrics")
-    .select("raw")
+    .select("url:raw->>url")
     .eq("metric_key", METRIC_KEY)
     .gte("fetched_at", cutoffIso)
     .limit(1000);
 
   if (error) throw error;
 
-  return new Set((data || []).map((row) => row.raw?.url).filter(Boolean));
+  return new Set((data || []).map((row) => row.url).filter(Boolean));
 }
 
 async function insertArticles(articles, fetchedAt) {
@@ -492,18 +493,10 @@ function sortArticlesForDisplay(articles) {
   });
 }
 
-async function readArticles() {
-  const supabase = getSupabaseAdmin();
-
-  const { data, error } = await supabase
-    .from("market_metrics")
-    .select("*")
-    .eq("metric_key", METRIC_KEY)
-    .eq("status", "ok")
-    .order("fetched_at", { ascending: false })
-    .limit(700);
-
-  if (error) throw error;
+async function readArticles(response) {
+  const data = await marketRows(getSupabaseAdmin(), {
+    name: "news", keys: [METRIC_KEY], columns: NEWS_COLUMNS, ok: true, limit: 700,
+  }, {response});
 
   const all = dedupeArticles((data || []).map(rowToArticle));
   const { fresh, older } = splitFreshAndOlder(all);
@@ -572,7 +565,7 @@ export default async function handler(request, response) {
       return;
     }
 
-    const { articles, diagnostics } = await readArticles();
+    const { articles, diagnostics } = await readArticles(response);
 
     response.status(200).json({
       build: BUILD,
@@ -588,7 +581,7 @@ export default async function handler(request, response) {
       message: articles.length ? null : "Ingen nyheter lagret ennå. Kjør /api/news?action=update.",
     });
   } catch (error) {
-    response.status(500).json({
+    response.status(error?.status === 402 ? 402 : 500).json({
       build: BUILD,
       status: "error",
       metricGroup: "newsfeed",

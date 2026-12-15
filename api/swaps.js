@@ -1,3 +1,4 @@
+import { marketRows, invalidateMarket, SWAP_COLUMNS } from "../lib/market-cache.js";
 import { getSupabaseAdmin } from "../lib/supabase.js";
 import updateSwapsHandler, { debugSwaps } from "../lib/update-swaps.js";
 
@@ -30,7 +31,12 @@ function emptyData() {
   };
 }
 
-async function fetchRows() {
+const swapOptions = {
+  name: "swaps", keys: WANTED.map(item => item.key), columns: SWAP_COLUMNS, limit: 2000,
+};
+
+// Cleanup needs original raw metadata for its write. Dashboard reads never do.
+async function fetchCleanupRows() {
   const supabase = getSupabaseAdmin();
   const results = await Promise.all(
     WANTED.map(async (item) => {
@@ -261,9 +267,14 @@ async function markSuspiciousRowsAsError(rows) {
 }
 
 async function cleanupOnePercentRowsHandler(response) {
-  const rows = await fetchRows();
+  const rows = await fetchCleanupRows();
   const suspiciousRows = findSuspiciousOnePercentRows(rows);
-  const updated = await markSuspiciousRowsAsError(suspiciousRows);
+  let updated;
+  try {
+    updated = await markSuspiciousRowsAsError(suspiciousRows);
+  } finally {
+    if (suspiciousRows.length) await invalidateMarket(swapOptions);
+  }
 
   response.setHeader("Cache-Control", "no-store, max-age=0");
   response.status(200).json({
@@ -279,7 +290,7 @@ async function cleanupOnePercentRowsHandler(response) {
 
 async function readSwapsHandler(request, response) {
   try {
-    const rows = await fetchRows();
+    const rows = await marketRows(getSupabaseAdmin(), swapOptions, {response});
     const suspiciousRows = findSuspiciousOnePercentRows(rows);
     const ignored = new Set(suspiciousRows.map(rowIdentity));
     const data = emptyData();
@@ -306,8 +317,8 @@ async function readSwapsHandler(request, response) {
         latestGoodFetchedAt: good?.fetched_at || null,
         latestGoodObservedDate: good?.observed_date || null,
         latestGoodValue: good?.value ?? null,
-        latestGoodRawMethod: good?.raw?.method || null,
-        latestGoodBuild: good?.raw?.build || null,
+        latestGoodRawMethod: good?.method || null,
+        latestGoodBuild: good?.build || null,
         ignoredSuspiciousRows: ignoredRowsForKey.length,
         ignoredLatestOnePct: Boolean(rawGood && ignored.has(rowIdentity(rawGood))),
       };
@@ -362,13 +373,13 @@ async function readSwapsHandler(request, response) {
         value: row.value,
         observed_date: row.observed_date,
         fetched_at: row.fetched_at,
-        rawBuild: row.raw?.build || null,
+        rawBuild: row.build || null,
         currency: currencyFromMetricKey(row.metric_key),
       })),
       diagnostics,
     });
   } catch (error) {
-    response.status(500).json({
+    response.status(error?.status === 402 ? 402 : 500).json({
       build: BUILD,
       status: "error",
       sourceName: "SEB Swap Rates",

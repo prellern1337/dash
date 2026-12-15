@@ -39,6 +39,8 @@ async function readYieldsHandler(request, response) {
     const rows = await fetchRows();
 
     const view = buildYieldView(rows);
+    response.setHeader("X-Dash-Read-Bytes", String(Buffer.byteLength(JSON.stringify(rows))));
+    response.setHeader("X-Dash-Read-Mode", "full");
 
     response.setHeader("Cache-Control", "no-store, max-age=0");
     response.status(200).json({

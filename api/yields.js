@@ -1,5 +1,6 @@
 export const config = { maxDuration: 60 };
 import { getSupabaseAdmin } from "../lib/supabase.js";
+import { marketRows } from "../lib/market-cache.js";
 import updateYieldsHandler from "../lib/update-yields.js";
 import { buildYieldView } from "../lib/yield-view.js";
 
@@ -19,28 +20,21 @@ function metricKey(source, segment) {
   return `yield_${source}_${segment}`;
 }
 
-async function fetchRows() {
-  const supabase = getSupabaseAdmin();
+async function fetchRows(response) {
   const keys = SOURCES.flatMap((source) => SEGMENTS.map((segment) => metricKey(source.key, segment.key)));
 
-  const { data, error } = await supabase
-    .from("market_metrics")
-    .select("*")
-    .in("metric_key", keys)
-    .order("fetched_at", { ascending: false })
-    .limit(200);
-
-  if (error) throw error;
-  return data || [];
+  const rows = await marketRows(getSupabaseAdmin(), {
+    name: "yields", keys, sharedLimit: true, limit: 200,
+    columns: "id,metric_key,fetched_at,value,status,message,source_name,source_url,source_document,period:raw->period",
+  }, {response});
+  return rows.map(({period, ...row}) => ({...row, raw:{period}}));
 }
 
 async function readYieldsHandler(request, response) {
   try {
-    const rows = await fetchRows();
+    const rows = await fetchRows(response);
 
     const view = buildYieldView(rows);
-    response.setHeader("X-Dash-Read-Bytes", String(Buffer.byteLength(JSON.stringify(rows))));
-    response.setHeader("X-Dash-Read-Mode", "full");
 
     response.setHeader("Cache-Control", "no-store, max-age=0");
     response.status(200).json({
@@ -49,7 +43,7 @@ async function readYieldsHandler(request, response) {
       fetchedAt: new Date().toISOString(),
     });
   } catch (error) {
-    response.status(500).json({
+    response.status(error?.status === 402 ? 402 : 500).json({
       status: "error",
       sourceName: "Prime yield",
       fetchedAt: new Date().toISOString(),

@@ -1,8 +1,16 @@
 import { insertMetric, getSupabaseAdmin } from "../lib/supabase.js";
+import { marketRows } from "../lib/market-cache.js";
 
 export const config = { maxDuration: 60 };
 
 const METRIC_KEY = "insider_trade";
+// Use JSON arrows to retain numeric and null values without the scraped article text.
+const TRADE_COLUMNS = [
+  "id,metric_key,observed_date,fetched_at,status,message,source_url,source_document",
+  "messageId:raw->messageId,messageUrl:raw->messageUrl,messageDate:raw->messageDate",
+  "issuerId:raw->issuerId,issuerName:raw->issuerName,title:raw->title,type:raw->type",
+  "personRole:raw->personRole,shares:raw->shares,pricePerShare:raw->pricePerShare",
+].join(",");
 const NEWSWEB_BASE = "https://newsweb.oslobors.no";
 const CATEGORY = "1102";
 
@@ -377,7 +385,7 @@ async function updateInsiderTrades(request, response) {
         status: trade.parseError ? "partial" : "ok",
         message: trade.parseError || null,
         raw: { ...trade, searchUrl: url, category: CATEGORY },
-      });
+      }, {compact: true});
       saved.push(row);
     }
 
@@ -420,10 +428,10 @@ function inferCompanyFromTitle(title) {
   return null;
 }
 
-function cleanIssuer(raw, row) {
-  const issuerId = raw.issuerId;
-  const issuerName = raw.issuerName;
-  const title = raw.title || row.source_document || "";
+function cleanIssuer(row) {
+  const issuerId = row.issuerId;
+  const issuerName = row.issuerName;
+  const title = row.title || row.source_document || "";
 
   if (!isBadIssuer(issuerId)) return { issuerId, issuerName: !isBadIssuer(issuerName) ? issuerName : issuerId };
 
@@ -440,29 +448,28 @@ function uniqueTrades(rows) {
   const trades = [];
 
   for (const row of rows || []) {
-    const raw = row.raw || {};
-    const id = raw.messageId || row.source_url || row.id;
+    const id = row.messageId || row.source_url || row.id;
     if (seen.has(id)) continue;
     seen.add(id);
 
-    const cleanedIssuer = cleanIssuer(raw, row);
+    const cleanedIssuer = cleanIssuer(row);
     const companyDisplay = cleanedIssuer.issuerId !== "—" ? cleanedIssuer.issuerId : cleanedIssuer.issuerName;
 
     if (isBadIssuer(companyDisplay)) continue;
 
     trades.push({
       id,
-      messageId: raw.messageId || null,
-      messageUrl: raw.messageUrl || row.source_url,
-      date: raw.messageDate || row.observed_date,
+      messageId: row.messageId || null,
+      messageUrl: row.messageUrl || row.source_url,
+      date: row.messageDate || row.observed_date,
       issuerId: cleanedIssuer.issuerId,
       issuerName: cleanedIssuer.issuerName,
       companyDisplay,
-      title: raw.title || row.source_document || "",
-      type: raw.type || "—",
-      personRole: raw.personRole || "—",
-      shares: raw.shares ?? null,
-      pricePerShare: raw.pricePerShare ?? null,
+      title: row.title || row.source_document || "",
+      type: row.type || "—",
+      personRole: row.personRole || "—",
+      shares: row.shares ?? null,
+      pricePerShare: row.pricePerShare ?? null,
       status: row.status,
       message: row.message,
       fetchedAt: row.fetched_at,
@@ -474,17 +481,10 @@ function uniqueTrades(rows) {
 }
 
 async function readInsiderTrades(request, response) {
-  const supabase = getSupabaseAdmin();
-
-  const { data, error } = await supabase
-    .from("market_metrics")
-    .select("*")
-    .eq("metric_key", METRIC_KEY)
-    .in("status", ["ok", "partial"])
-    .order("fetched_at", { ascending: false })
-    .limit(250);
-
-  if (error) throw error;
+  const data = await marketRows(getSupabaseAdmin(), {
+    name: "insiders", keys: [METRIC_KEY], columns: TRADE_COLUMNS,
+    statuses: ["ok", "partial"], limit: 250,
+  }, {response});
 
   const trades = uniqueTrades(data);
   const sevenDaysAgo = new Date();
@@ -516,7 +516,7 @@ export default async function handler(request, response) {
 
     await readInsiderTrades(request, response);
   } catch (error) {
-    response.status(500).json({
+    response.status(error?.status === 402 ? 402 : 500).json({
       status: "error",
       metricKey: METRIC_KEY,
       message: error instanceof Error ? error.message : "Ukjent feil i innsidehandel-endepunktet.",

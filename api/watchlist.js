@@ -1,3 +1,4 @@
+import { marketRows, SERIES_COLUMNS } from "../lib/market-cache.js";
 import { metricInsert } from "../lib/scheduled-writes.js";
 import { getSupabaseAdmin } from "../lib/supabase.js";
 
@@ -554,7 +555,7 @@ async function getExistingDates(metricKey, cutoffIso) {
   // The read endpoint filters status = "ok", so catch-up must do the same.
   const { data, error } = await supabase
     .from("market_metrics")
-    .select("metric_key,observed_date")
+    .select("observed_date")
     .eq("metric_key", metricKey)
     .eq("status", "ok")
     .gt("value", 0)
@@ -563,7 +564,7 @@ async function getExistingDates(metricKey, cutoffIso) {
 
   if (error) throw error;
 
-  return new Set((data || []).map((row) => `${row.metric_key}|${row.observed_date}`));
+  return new Set((data || []).map((row) => `${metricKey}|${row.observed_date}`));
 }
 
 function dateSpanDaysFromSet(existingSet, metricKey) {
@@ -593,7 +594,7 @@ async function insertRows(rows) {
   if (!rows.length) return [];
 
   const supabase = getSupabaseAdmin();
-  const { data, error } = await metricInsert(supabase, rows).select("*");
+  const { data, error } = await metricInsert(supabase, rows).select("id");
 
   if (error) throw error;
   return data || [];
@@ -663,7 +664,8 @@ async function updateWatchlist(action, group = "all") {
       const cutoff = needsHistoryCatchup ? longCutoff : recentCutoff;
       const filteredRows = filterHistoryRowsSince(rows, cutoff);
       const usefulRows = filteredRows;
-      const existing = needsHistoryCatchup ? longExisting : await getExistingDates(asset.metricKey, cutoff);
+      const existing = needsHistoryCatchup || longExisting.size < 1000
+        ? longExisting : await getExistingDates(asset.metricKey, cutoff);
       const metricRows = rowsToMetricRows(asset, usefulRows, fetchedAt, existing);
       const inserted = await insertRows(metricRows);
 
@@ -694,48 +696,12 @@ async function updateWatchlist(action, group = "all") {
   };
 }
 
-async function fetchRowsForMetricKey(metricKey, cutoffIso) {
-  const supabase = getSupabaseAdmin();
-
-  const { data, error } = await supabase
-    .from("market_metrics")
-    .select("*")
-    .eq("metric_key", metricKey)
-    .eq("status", "ok")
-    .gte("observed_date", cutoffIso)
-    .not("observed_date", "is", null)
-    .order("observed_date", { ascending: true })
-    .limit(1000);
-
-  if (error) throw error;
-  return data || [];
-}
-
-async function fetchRows(group = "main") {
-  const assets = assetsForGroup(group);
-  const cutoffIso = addDays(new Date(), -760).toISOString().slice(0, 10);
-  const results = await Promise.allSettled(
-    assets.map((asset) => fetchRowsForMetricKey(asset.metricKey, cutoffIso))
-  );
-
-  const rows = [];
-  const errors = [];
-
-  results.forEach((result, index) => {
-    const asset = assets[index];
-
-    if (result.status === "fulfilled") {
-      rows.push(...result.value);
-    } else {
-      errors.push(`${asset.name}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
-    }
-  });
-
-  if (errors.length && !rows.length) {
-    throw new Error(errors.join(" | "));
-  }
-
-  return rows;
+async function fetchRows(response, group = "main") {
+  return marketRows(getSupabaseAdmin(), {
+    name: "watch-" + normalizeGroup(group), keys: assetsForGroup(group).map(item => item.metricKey),
+    columns: SERIES_COLUMNS, daily: true, ok: true, limit: 1000,
+    cutoff: addDays(new Date(), -760).toISOString().slice(0, 10),
+  }, {response});
 }
 
 function rowDate(row) {
@@ -916,11 +882,11 @@ export default async function handler(request, response) {
       return;
     }
 
-    const rows = await fetchRows(readGroup);
+    const rows = await fetchRows(response, readGroup);
     response.setHeader("Cache-Control", "no-store, max-age=0");
     response.status(200).json(await buildReadPayload(rows, readGroup));
   } catch (error) {
-    response.status(500).json({
+    response.status(error?.status === 402 ? 402 : 500).json({
       status: "error",
       metricGroup: "watchlist",
       message: error instanceof Error ? error.message : "Ukjent feil i watchlist-endepunktet.",

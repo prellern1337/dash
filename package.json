@@ -8,6 +8,7 @@
   "dependencies": {
     "@sparticuz/chromium": "latest",
     "@supabase/supabase-js": "latest",
+    "@vercel/functions": "4.0.1",
     "@vitejs/plugin-react": "4.3.4",
     "framer-motion": "11.11.17",
     "lucide-react": "0.468.0",

@@ -1,3 +1,4 @@
+import { callApiHandler, summarizeRates } from "../lib/rates/update-status.js";
 import readNibor from "../lib/rates/read-nibor.js";
 import readStibor from "../lib/rates/read-stibor.js";
 import updateNibor from "../lib/rates/update-nibor.js";
@@ -38,56 +39,17 @@ function makeDelegateRequest(request, extraQuery = {}) {
   };
 }
 
-async function callApiHandler(handler, label) {
-  return new Promise((resolve) => {
-    const request = {
-      headers: {},
-      method: "GET",
-      query: {},
-      url: "https://local/api/rates?action=update",
-    };
-
-    const response = {
-      statusCode: 200,
-      headers: {},
-      setHeader(key, value) {
-        this.headers[key] = value;
-      },
-      status(code) {
-        this.statusCode = code;
-        return this;
-      },
-      json(payload) {
-        resolve({
-          key: label,
-          httpStatus: this.statusCode,
-          ...payload,
-        });
-      },
-    };
-
-    Promise.resolve(handler(request, response)).catch((error) => {
-      resolve({
-        key: label,
-        httpStatus: 500,
-        status: "error",
-        message: error instanceof Error ? error.message : String(error),
-      });
-    });
-  });
-}
-
 async function updateAll(response) {
   const results = await Promise.all([
     callApiHandler(updateNibor, "nibor_3m"),
     callApiHandler(updateStibor, "stibor_3m"),
   ]);
 
-  const hasError = results.some((result) => result.status === "error");
+  const summary = summarizeRates(results);
 
-  response.status(hasError ? 207 : 200).json({
+  response.status(summary.httpStatus).json({
     build: BUILD,
-    status: hasError ? "partial" : "ok",
+    status: summary.status,
     generatedAt: new Date().toISOString(),
     results,
   });

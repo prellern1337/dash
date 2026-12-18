@@ -12,11 +12,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
+    if: github.ref == 'refs/heads/main'
     steps:
+      - uses: actions/checkout@v4
       - name: Trigger Vercel rate update
         env:
           VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
         run: |
-          curl -fsS \
+          body=$(mktemp)
+          trap 'rm -f "$body"' EXIT
+          if ! code=$(curl -sS --max-time 90 -o "$body" -w '%{http_code}' \
             -H "x-vercel-protection-bypass: ${VERCEL_AUTOMATION_BYPASS_SECRET}" \
-            "https://dash-eight-topaz.vercel.app/api/rates?action=update&type=all"
+            "https://dash-eight-topaz.vercel.app/api/rates?action=update&type=all"); then
+            echo 'Rate update transport failure' >&2
+            exit 1
+          fi
+          node scripts/check-rate-update.mjs "$code" "$body"

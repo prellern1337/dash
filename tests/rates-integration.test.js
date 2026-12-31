@@ -7,8 +7,11 @@ import rates from "../api/rates.js";
 
 const require = createRequire(import.meta.url);
 const parser = require.resolve("pdf-parse/lib/pdf-parse.js");
-async function update(t, type, fail = [], quota = false) {
+async function update(t, type, fail = [], quota = false, niborBody, tableConfirmed = false, checkEnv) {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-21T17:12Z") });
   const env = {
+    NIBOR_SB1_CONFIRMED_TABLE: String(tableConfirmed),
+    ...(checkEnv ? { VERCEL_ENV: checkEnv } : {}),
     SUPABASE_URL: "https://fixture.invalid",
     SUPABASE_SERVICE_ROLE_KEY: "fixture",
   };
@@ -23,17 +26,26 @@ async function update(t, type, fail = [], quota = false) {
   const original = require.cache[parser];
   require.cache[parser] = {
     loaded: true,
-    exports: async () => ({ text: "3 mnd NIBOR var uendret på 4.55 %" }),
+    exports: async (_pdf, options) => {
+      assert.equal(options.max, 1);
+      assert.equal(typeof options.pagerender, "function");
+      const body = niborBody ?? "3 mnd NIBOR var uendret på 4.55 %";
+      return { text: "Morgenrapport Renter og Valuta\nmandag 21. desember 2026\n" + body };
+    },
   };
   t.after(() => {
     if (original) require.cache[parser] = original;
     else delete require.cache[parser];
   });
-  const calls = [];
+  const calls = [], writes = [], sources = [];
   t.mock.method(globalThis, "fetch", async (input, options = {}) => {
     const u = new URL(input);
     if (u.hostname === "fixture.invalid") {
       calls.push(options.method);
+      if (options.method === "POST") {
+        const [row] = JSON.parse(options.body);
+        writes.push({ row, select: u.searchParams.get("select") });
+      }
       if (quota)
         return Response.json(
           { code: "exceed_egress_quota", message: "Quota exceeded" },
@@ -44,7 +56,9 @@ async function update(t, type, fail = [], quota = false) {
       return Response.json([{ value: 4.1 }]);
     }
     const key = u.hostname === "www.sparebank1.no" ? "nibor" : "stibor";
+    sources.push(key);
     if (fail.includes(key)) return new Response("", { status: 502 });
+    if (key === "nibor") return new Response("%PDF-fixture");
     return new Response("Interbank Rate 2.02 2.01 percent");
   });
   const res = {
@@ -56,8 +70,9 @@ async function update(t, type, fail = [], quota = false) {
       this.body = body;
     },
   };
-  await rates({ query: { action: "update", type } }, res);
-  return { ...res, calls };
+  const action = checkEnv ? "check-nibor" : "update";
+  await rates({ query: { action, type } }, res);
+  return { ...res, calls, writes, sources };
 }
 for (const [fail, code, status] of [
   [[], 200, "ok"],
@@ -155,3 +170,73 @@ test("workflow checks exit status with offline curl", () => {
     if (body === incident) assert.match(run.stdout, /NIBOR/i);
   }
 });
+
+test("NIBOR success uses one source, one compact write and no history read", async (t) => {
+  const r = await update(t, "nibor");
+  assert.equal(r.code, 200);
+  assert.deepEqual(r.sources, ["nibor"]);
+  assert.deepEqual(r.calls, ["POST"]);
+  const [{ row, select }] = r.writes;
+  assert.equal(select, "id,created_at");
+  assert.equal(row.observed_date, "2026-12-18");
+  assert.equal(row.value, 4.55);
+  assert.deepEqual(row.raw, {
+    method: "sb1_comment", report_date: "2026-12-21", date_basis: "previous_nok_business_day",
+  });
+});
+
+test("missing NIBOR level preserves PR 23 partial status and STIBOR success", async (t) => {
+  const r = await update(t, "all", [], false, "Markedets forventning til 3m Nibor 5.00 %");
+  assert.equal(r.code, 207);
+  assert.equal(r.body.status, "partial");
+  const [nibor, stibor] = r.body.results;
+  assert.equal(nibor.httpStatus, 500);
+  assert.match(nibor.message, /3M NIBOR/);
+  assert.equal(stibor.httpStatus, 200);
+  assert.deepEqual(r.sources.sort(), ["nibor", "stibor"]);
+  assert.equal(r.calls.filter(x => x === "GET").length, 2);
+  assert.equal(r.writes.length, 2);
+  const { row, select } = r.writes.find(x => x.row.metric_key === "nibor_3m");
+  assert.equal(select, "id,created_at");
+  assert.equal(row.status, "error");
+  assert.equal(row.value, null);
+  assert.equal(row.observed_date, null);
+});
+
+for (const confirmed of [false, true]) {
+  test("SB1 table confirmation setting " + confirmed, async (t) => {
+    const body = [
+      "Korte og lange renter (swap)",
+      "Valuta 3 mnd 1 år 3 år 5 år 7 år 10 år",
+      "NOK 4,51 4,66 4,77 4,33 4,28 4,17",
+      "Markedets forventning til 3m NIBOR",
+    ].join("\n");
+    const r = await update(t, "nibor", [], false, body, confirmed);
+    assert.equal(r.code, confirmed ? 200 : 500);
+    assert.deepEqual(r.sources, ["nibor"]);
+    assert.equal(r.writes.length, 1);
+    const [{ row }] = r.writes;
+    assert.equal(row.value, confirmed ? 4.51 : null);
+    assert.equal(row.status, confirmed ? "ok" : "error");
+    if (confirmed) assert.equal(row.raw.method, "sb1_nok_3m");
+    else {
+      assert.match(row.message, /NOK 3 mnd 4,51 %.*ikke bekreftet/);
+      assert.equal(row.observed_date, null);
+    }
+  });
+}
+
+for (const [environment, body, code] of [
+  ["preview", "3 mnd NIBOR på 4,55 %", 200],
+  ["preview", "Markedets forventning til 3m Nibor", 422],
+  ["production", "3 mnd NIBOR på 4,55 %", 404],
+]) {
+  test("check-nibor never uses Supabase, HTTP " + code, async t => {
+    const r = await update(t, "nibor", [], false, body, false, environment);
+    assert.equal(r.code, code);
+    assert.deepEqual(r.calls, []);
+    assert.deepEqual(r.sources, code === 404 ? [] : ["nibor"]);
+    if (code !== 404) assert.equal(r.body.dryRun, true);
+    if (code === 200) assert.equal(r.body.result.value, 4.55);
+  });
+}

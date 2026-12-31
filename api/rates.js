@@ -1,4 +1,5 @@
-import { callApiHandler, summarizeRates } from "../lib/rates/update-status.js";
+import { fetchNibor } from "../lib/rates/nibor-source.js";
+import { callApiHandler, describeError, summarizeRates } from "../lib/rates/update-status.js";
 import readNibor from "../lib/rates/read-nibor.js";
 import readStibor from "../lib/rates/read-stibor.js";
 import updateNibor from "../lib/rates/update-nibor.js";
@@ -60,6 +61,20 @@ export default async function handler(request, response) {
   const type = normaliseType(getParam(request, "type") || getParam(request, "rate") || "nibor");
 
   response.setHeader?.("Cache-Control", "no-store, max-age=0");
+
+  // Exercise the actual deployed PDF parser without entering either DB path.
+  if (action === "check-nibor") {
+    if (process.env.VERCEL_ENV !== "preview")
+      return response.status(404).json({ status: "unavailable" });
+    try {
+      const result = await fetchNibor(new Date());
+      return response.status(200).json({ status: "ok", dryRun: true, result });
+    } catch (error) {
+      return response.status(422).json({
+        status: "error", dryRun: true, message: describeError(error),
+      });
+    }
+  }
 
   if (action === "update") {
     if (type === "all") return updateAll(response);
